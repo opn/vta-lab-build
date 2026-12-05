@@ -1,0 +1,142 @@
+name: VTI Fig aarch64 build
+
+# The Fig named release of OpenVTC's verifiable-trust-infrastructure, built for a
+# Raspberry Pi 5 on a GitHub-hosted arm64 runner: the community's trust agent
+# (vta), the community service (vtc) and the two operator CLIs (pnm, cnm).
+# Started by hand only; the older vta-service-v0.34.1 workflow is untouched.
+on:
+  workflow_dispatch:
+
+env:
+  TAG: VTI-Fig-R1
+  COMMIT: e4a32eef5b6e5a8978c369c09ec35441e0e2ef4a
+  # Upstream's defaults with the OS keyring swapped for the config seed: a Pi has
+  # no Secret Service. cli-synthesis is required by the vta binary itself.
+  VTA_FEATURES: setup,rest,didcomm,tsp,cli-synthesis,webs,jemalloc,config-seed
+  VTC_FEATURES: setup,website,admin-ui,tsp,jemalloc,config-secret
+  PNM_FEATURES: config-session,tsp
+  CNM_FEATURES: config-session
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Clone upstream at the pinned tag
+        run: |
+          git clone --quiet --depth 1 --branch "$TAG" \
+            https://github.com/OpenVTC/verifiable-trust-infrastructure src
+          got=$(git -C src rev-parse HEAD)
+          [ "$got" = "$COMMIT" ] || { echo "commit mismatch: $got != $COMMIT"; exit 1; }
+
+      - name: Build the builder image
+        run: docker build -q -t vti-fig-builder:bookworm docker/vti-fig-builder
+
+      - name: Write the source lock
+        run: |
+          mkdir -p out
+          df -h / | tee out/disk-before.txt
+          docker run --rm vti-fig-builder:bookworm sh -c \
+            'rustc --version; cargo --version; node --version; npm --version; dpkg-query -W libdbus-1-dev libssl-dev pkg-config clang cmake libc6' > out/image.versions
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, time
+          sh = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
+          json.dump({
+            "repo": "OpenVTC/verifiable-trust-infrastructure",
+            "tag": os.environ["TAG"], "commit": os.environ["COMMIT"],
+            "cargo_lock_sha256": hashlib.sha256(open("src/Cargo.lock","rb").read()).hexdigest(),
+            "features": {k: os.environ[k + "_FEATURES"].split(",") for k in ("VTA", "VTC", "PNM", "CNM")},
+            "no_default_features": True, "locked": True,
+            "target": "aarch64-unknown-linux-gnu",
+            "builder_base": "rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea",
+            "builder_versions": open("out/image.versions").read().strip().split("\n"),
+            "runner": sh("uname","-srm"),
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+          }, open("out/lock.json","w"), indent=1)
+          PY
+          cat out/lock.json
+
+      # Each binary is its own step and may fail alone, so one run shows every
+      # failure. The last step turns any failure into a failed run.
+      - name: Build vta
+        id: vta
+        continue-on-error: true
+        run: |
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            vti-fig-builder:bookworm \
+            cargo build --release --locked -p vta-service --bin vta \
+              --no-default-features --features "$VTA_FEATURES"
+          cp src/target/release/vta out/vta
+
+      - name: Build pnm (headless)
+        id: pnm
+        continue-on-error: true
+        run: |
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            vti-fig-builder:bookworm \
+            cargo build --release --locked -p pnm-cli --bin pnm \
+              --no-default-features --features "$PNM_FEATURES"
+          cp src/target/release/pnm out/pnm
+
+      - name: Build cnm (headless)
+        id: cnm
+        continue-on-error: true
+        run: |
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            vti-fig-builder:bookworm \
+            cargo build --release --locked -p cnm-cli --bin cnm \
+              --no-default-features --features "$CNM_FEATURES"
+          cp src/target/release/cnm out/cnm
+
+      - name: Build vtc (with the admin UI)
+        id: vtc
+        continue-on-error: true
+        run: |
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            vti-fig-builder:bookworm \
+            cargo build --release --locked -p vtc-service --bin vtc \
+              --no-default-features --features "$VTC_FEATURES"
+          cp src/target/release/vtc out/vtc
+
+      - name: Hash what was built
+        if: always()
+        run: |
+          df -h / | tee out/disk-after.txt
+          cd out
+          for b in vta pnm cnm vtc; do
+            if [ -f "$b" ]; then sha256sum "$b"; file "$b"; ls -l "$b"; else echo "MISSING $b"; fi
+          done | tee artifacts.sha256
+          {
+            echo "### VTI-Fig-R1 for aarch64"
+            echo "| binary | result |"; echo "|---|---|"
+            echo "| vta | ${{ steps.vta.outcome }} |"
+            echo "| pnm | ${{ steps.pnm.outcome }} |"
+            echo "| cnm | ${{ steps.cnm.outcome }} |"
+            echo "| vtc | ${{ steps.vtc.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: vti-fig-aarch64
+          path: out/
+
+      - name: Fail the run if any binary failed
+        if: steps.vta.outcome != 'success' || steps.pnm.outcome != 'success' || steps.cnm.outcome != 'success' || steps.vtc.outcome != 'success'
+        run: |
+          echo "vta=${{ steps.vta.outcome }} pnm=${{ steps.pnm.outcome }} cnm=${{ steps.cnm.outcome }} vtc=${{ steps.vtc.outcome }}"
+          exit 1

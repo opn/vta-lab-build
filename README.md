@@ -32,3 +32,12 @@ single crate and needs more than 4 GB for one compiler process.
 
 Nothing here is production infrastructure. No secrets are used, and the build
 runs only public, pinned sources.
+
+## The Fig named release
+
+`.github/workflows/vti-fig.yml` builds the whole operator set at the `VTI-Fig-R1`
+tag: `vta`, `vtc` (with its admin UI, so the builder image carries Node), and the
+headless `pnm` and `cnm` CLIs. It is started by hand and builds once; the
+two-runner comparison above has not been repeated for it yet. Features are
+upstream's defaults with the OS keyring swapped for the config seed, because a
+Pi has no Secret Service.
