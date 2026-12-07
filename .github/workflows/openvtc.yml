@@ -1,0 +1,95 @@
+name: openvtc build
+
+# openvtc, the member's terminal app for OpenVTC communities (setup, `community join`,
+# health), built for the Join Tool so nobody compiles it on a laptop or a Pi.
+# Upstream (OpenVTC/openvtc) publishes crates only, no binaries.
+#   macOS arm64:   the member's Mac
+#   Linux aarch64: a Raspberry Pi (Debian bookworm, glibc 2.36), in the same builder
+#                  image as vti-fig.yml
+# Default features, as `cargo install openvtc` gives: openpgp-card is on, so Linux
+# needs libpcsclite and libdbus at run time; the hash step records what each binary links.
+# Started by hand only.
+on:
+  workflow_dispatch:
+
+env:
+  TAG: v0.9.0
+  COMMIT: 4d60c554fe470d3b3c75cf4cc3a507e1f75faeb6
+
+jobs:
+  linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Clone upstream at the pinned tag
+        run: |
+          git clone --quiet --depth 1 --branch "$TAG" https://github.com/OpenVTC/openvtc src
+          got=$(git -C src rev-parse HEAD)
+          [ "$got" = "$COMMIT" ] || { echo "commit mismatch: $got != $COMMIT"; exit 1; }
+
+      - name: Build the builder image
+        run: docker build -q -t vti-fig-builder:bookworm docker/vti-fig-builder
+
+      # rust-toolchain.toml pins 1.100.0, the builder image's own compiler.
+      - name: Build openvtc
+        run: |
+          mkdir -p out
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            vti-fig-builder:bookworm sh -c '
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends libpcsclite-dev >/dev/null &&
+              rustc --version &&
+              cargo build --release --locked -p openvtc --bin openvtc &&
+              ldd target/release/openvtc > target/release/openvtc.ldd'
+          cp src/target/release/openvtc src/target/release/openvtc.ldd out/
+
+      - name: Hash what was built
+        run: |
+          cd out
+          { sha256sum openvtc; file openvtc; ls -l openvtc; } | tee artifacts.sha256
+          echo "runtime links:"; cat openvtc.ldd
+          {
+            echo "### openvtc $TAG for Linux aarch64 ($COMMIT)"
+            echo '```'; cat artifacts.sha256; echo; cat openvtc.ldd; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openvtc-linux-aarch64
+          path: out/
+
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Clone upstream at the pinned tag
+        run: |
+          git clone --quiet --depth 1 --branch "$TAG" https://github.com/OpenVTC/openvtc src
+          [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "commit mismatch"; exit 1; }
+
+      # rustup reads src/rust-toolchain.toml and installs 1.100.0 itself.
+      - name: Build openvtc
+        run: |
+          cd src
+          rustc --version
+          cargo build --release --locked -p openvtc --bin openvtc
+
+      - name: Hash what was built
+        run: |
+          mkdir -p out && cp src/target/release/openvtc out/
+          cd out
+          { shasum -a 256 openvtc; file openvtc; ls -l openvtc; } | tee artifacts.sha256
+          otool -L openvtc | tee openvtc.otool
+          {
+            echo "### openvtc $TAG for macOS arm64 ($COMMIT)"
+            echo '```'; cat artifacts.sha256; echo; cat openvtc.otool; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openvtc-macos-arm64
+          path: out/
