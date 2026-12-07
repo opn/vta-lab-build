@@ -3,7 +3,9 @@ name: Mediator build
 # The Affinidi Messaging Mediator (DIDComm v2 + TSP) that VTI-Fig-R1 pins, and its
 # setup tool, for an x86_64 Debian server. Upstream publishes no binaries, and its
 # container image holds the mediator but not the VTA flows we need from mediator-setup.
-#   mediator        default features: didcomm, tsp, redis-backend, jemalloc, vta
+#   mediator        default features (didcomm, tsp, redis-backend, jemalloc, vta) plus
+#                   fjall-backend, the embedded single-node store: one binary, and
+#                   [storage].backend in mediator.toml picks redis or fjall at runtime
 #   mediator-setup  vta only (file:// secrets are always built in; no cloud backends)
 # Built in upstream's own builder base (docker/mediator.Dockerfile at the tag):
 # rust 1.100.0 on Debian bookworm, glibc 2.36, so the binaries run on bookworm and trixie.
@@ -41,7 +43,7 @@ jobs:
               cargo build --release --locked \
                 -p affinidi-messaging-mediator -p affinidi-messaging-mediator-setup \
                 --no-default-features \
-                --features affinidi-messaging-mediator/default,affinidi-messaging-mediator-setup/vta'
+                --features affinidi-messaging-mediator/default,affinidi-messaging-mediator/fjall-backend,affinidi-messaging-mediator-setup/vta'
           cp src/target/release/mediator src/target/release/mediator-setup out/
           cp src/crates/affinidi-messaging-mediator/conf/mediator.toml out/mediator.toml.upstream
 
