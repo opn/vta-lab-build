@@ -1,0 +1,58 @@
+name: Mediator build
+
+# The Affinidi Messaging Mediator (DIDComm v2 + TSP) that VTI-Fig-R1 pins, and its
+# setup tool, for an x86_64 Debian server. Upstream publishes no binaries, and its
+# container image holds the mediator but not the VTA flows we need from mediator-setup.
+#   mediator        default features: didcomm, tsp, redis-backend, jemalloc, vta
+#   mediator-setup  vta only (file:// secrets are always built in; no cloud backends)
+# Built in upstream's own builder base (docker/mediator.Dockerfile at the tag):
+# rust 1.100.0 on Debian bookworm, glibc 2.36, so the binaries run on bookworm and trixie.
+# Started by hand only.
+on:
+  workflow_dispatch:
+
+env:
+  MEDIATOR_TAG: v0.56.0
+  MEDIATOR_COMMIT: b8bf3a45dd62397991c184425716a3dd82aa8ab0
+  BUILDER: rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Clone upstream at the pinned tag
+        run: |
+          git clone --quiet --depth 1 --branch "$MEDIATOR_TAG" \
+            https://github.com/affinidi/affinidi-messaging-mediator src
+          got=$(git -C src rev-parse HEAD)
+          [ "$got" = "$MEDIATOR_COMMIT" ] || { echo "commit mismatch: $got != $MEDIATOR_COMMIT"; exit 1; }
+
+      - name: Build mediator and mediator-setup
+        run: |
+          mkdir -p out
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            "$BUILDER" sh -c '
+              apt-get update -qq &&
+              apt-get install -y -qq --no-install-recommends build-essential pkg-config libdbus-1-dev libssl-dev &&
+              cargo build --release --locked \
+                -p affinidi-messaging-mediator -p affinidi-messaging-mediator-setup \
+                --no-default-features \
+                --features affinidi-messaging-mediator/default,affinidi-messaging-mediator-setup/vta'
+          cp src/target/release/mediator src/target/release/mediator-setup out/
+          cp src/crates/affinidi-messaging-mediator/conf/mediator.toml out/mediator.toml.upstream
+
+      - name: Hash what was built
+        run: |
+          cd out
+          for b in mediator mediator-setup mediator.toml.upstream; do sha256sum "$b"; file "$b"; done | tee artifacts.sha256
+          ldd mediator | tee -a artifacts.sha256
+          echo "### Mediator $MEDIATOR_TAG for x86_64 ($MEDIATOR_COMMIT)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mediator-x86_64
+          path: out/
