@@ -1,0 +1,86 @@
+name: VTN Fig build
+
+# The Fig named release of OpenVTC's verifiable-trust-network: the network service (vtn)
+# and its operator CLI (nnm, the Network Network Manager). Built on GitHub-hosted runners
+# so no laptop or Pi has to compile it.
+#   aarch64 Linux (Raspberry Pi): vtn + nnm, in the same builder image as vti-fig.yml
+#   macOS arm64 (the operator's laptop): nnm, plus cnm from VTI-Fig-R1
+# Started by hand only.
+on:
+  workflow_dispatch:
+
+env:
+  VTN_TAG: VTI-Fig
+  VTN_COMMIT: ce69602ab61497de45c5b803ad2391963fafd77a
+  VTI_TAG: VTI-Fig-R1
+  VTI_COMMIT: e4a32eef5b6e5a8978c369c09ec35441e0e2ef4a
+
+jobs:
+  linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Clone upstream at the pinned tag
+        run: |
+          git clone --quiet --depth 1 --branch "$VTN_TAG" \
+            https://github.com/OpenVTC/verifiable-trust-network src
+          got=$(git -C src rev-parse HEAD)
+          [ "$got" = "$VTN_COMMIT" ] || { echo "commit mismatch: $got != $VTN_COMMIT"; exit 1; }
+
+      - name: Build the builder image
+        run: docker build -q -t vti-fig-builder:bookworm docker/vti-fig-builder
+
+      # vtn without the OS keyring (a Pi has no Secret Service): encrypted_file is always built in.
+      - name: Build vtn and nnm
+        run: |
+          mkdir -p out
+          epoch=$(git -C src log -1 --format=%ct)
+          docker run --rm -v "$PWD/src":/src -w /src \
+            -e CARGO_TARGET_DIR=/src/target -e SOURCE_DATE_EPOCH="$epoch" \
+            -e RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" \
+            vti-fig-builder:bookworm sh -c '
+              cargo build --release --locked -p vtn-service --bin vtn --no-default-features &&
+              cargo build --release --locked -p nnm-cli --bin nnm'
+          cp src/target/release/vtn src/target/release/nnm out/
+          cp src/templates/vtn-host.json out/
+
+      - name: Hash what was built
+        run: |
+          cd out
+          for b in vtn nnm vtn-host.json; do sha256sum "$b"; file "$b"; done | tee artifacts.sha256
+          echo "### VTN $VTN_TAG for aarch64 ($VTN_COMMIT)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vtn-fig-aarch64
+          path: out/
+
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Clone upstream at the pinned tags
+        run: |
+          git clone --quiet --depth 1 --branch "$VTN_TAG" https://github.com/OpenVTC/verifiable-trust-network vtn
+          git clone --quiet --depth 1 --branch "$VTI_TAG" https://github.com/OpenVTC/verifiable-trust-infrastructure vti
+          [ "$(git -C vtn rev-parse HEAD)" = "$VTN_COMMIT" ] || { echo "vtn commit mismatch"; exit 1; }
+          [ "$(git -C vti rev-parse HEAD)" = "$VTI_COMMIT" ] || { echo "vti commit mismatch"; exit 1; }
+
+      # Default features: the operator's keys go to the macOS Keychain.
+      - name: Build nnm
+        run: (cd vtn && cargo build --release --locked -p nnm-cli --bin nnm)
+
+      - name: Build cnm
+        run: (cd vti && cargo build --release --locked -p cnm-cli --bin cnm)
+
+      - name: Hash what was built
+        run: |
+          mkdir -p out && cp vtn/target/release/nnm vti/target/release/cnm out/
+          cd out && for b in nnm cnm; do shasum -a 256 "$b"; file "$b"; done | tee artifacts.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vtn-fig-macos-arm64
+          path: out/
